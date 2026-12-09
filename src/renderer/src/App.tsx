@@ -97,6 +97,13 @@ interface Msg {
   request?: { text: string; images: string[]; context?: string }
 }
 
+export function settleTaskRunOnDone(run: TaskRun | undefined, event: Extract<AgentEvent, { type: 'done' }>): TaskRun | undefined {
+  if (!run || run.status !== 'running') return run
+  const status: TaskRun['status'] = event.error || event.finishReason === 'error'
+    ? 'failed' : event.finishReason === 'abort' ? 'paused' : 'done'
+  return { ...run, status, ...(event.error ? { error: event.error } : {}) }
+}
+
 const PERMISSIONS: { key: PermissionMode; label: string; desc: string; icon: React.JSX.Element }[] = [
   {
     key: 'plan',
@@ -874,6 +881,7 @@ export default function App(): React.JSX.Element {
       }
       // 别的任务还在跑时，它的事件不要灌进当前界面
       if (event.sessionId && sessionIdRef.current && event.sessionId !== sessionIdRef.current) return
+      if (event.type === 'run') activeTaskRunIdRef.current = event.run.id
       if (event.sessionId && event.sessionId !== chatSeqSessionRef.current) {
         chatSeqSessionRef.current = event.sessionId
         chatSeqRef.current = 0
@@ -888,13 +896,14 @@ export default function App(): React.JSX.Element {
         if (owner && (owner.sessionId !== event.sessionId || owner.settledSeq !== event.seq || event.seq <= owner.minSeq)) return
         const previousOrder = projectionOrderRef.current.get(event.sessionId)
         if (previousOrder && (event.seq <= previousOrder.seq || event.turnRevision < previousOrder.turnRevision)) return
+        const legacyProjection = event.backend === 'legacy'
         const projected = event.ui as Msg[]
         if (!Array.isArray(projected) || !projected.every((row) => row && typeof row.id === 'string' && row.id &&
-            typeof row.entryId === 'string' && row.entryId && typeof row.content === 'string' && ['user', 'assistant'].includes(row.role) && Array.isArray(row.tools) &&
+            (legacyProjection || (typeof row.entryId === 'string' && row.entryId)) && typeof row.content === 'string' && ['user', 'assistant'].includes(row.role) && Array.isArray(row.tools) &&
             row.tools.every((tool) => tool && typeof tool.id === 'string' && tool.id && (!tool.sdkEntryId || tool.sdkEntryId === row.entryId)) &&
             (row.request === undefined || (row.role === 'user' && row.request && typeof row.request.text === 'string' && Array.isArray(row.request.images) &&
               row.request.images.every((path) => typeof path === 'string') && (row.request.context === undefined || typeof row.request.context === 'string'))))) return
-        if (new Set(projected.map((row) => row.entryId)).size !== projected.length ||
+        if ((!legacyProjection && new Set(projected.map((row) => row.entryId)).size !== projected.length) ||
             new Set(projected.map((row) => row.id)).size !== projected.length ||
             projected.some((row) => new Set(row.tools.map((tool) => tool.id)).size !== row.tools.length)) return
         chatSeqRef.current = event.seq
@@ -902,10 +911,11 @@ export default function App(): React.JSX.Element {
         if (event.usage) setUsage(event.usage)
         setMessages((previous) => {
           // Duplicate owners are ambiguous; never move an attachment or undo annotation by text or position.
-          const byEntry = new Map<string, Msg | null>()
+          const byIdentity = new Map<string, Msg | null>()
           const byTool = new Map<string, ToolRun | null>()
           for (const row of previous) {
-            if (row.entryId) byEntry.set(row.entryId, byEntry.has(row.entryId) ? null : row)
+            const identity = legacyProjection ? row.id : row.entryId
+            if (identity) byIdentity.set(identity, byIdentity.has(identity) ? null : row)
             for (const tool of row.tools) {
               if (!tool.sdkEntryId) continue
               const key = JSON.stringify([tool.sdkEntryId, tool.id])
@@ -913,7 +923,8 @@ export default function App(): React.JSX.Element {
             }
           }
           return projected.map((row) => {
-            const matched = byEntry.get(row.entryId!)
+            const identity = legacyProjection ? row.id : row.entryId!
+            const matched = byIdentity.get(identity)
             const existing = matched?.role === row.role ? matched : undefined
             return { ...existing, ...row,
               ...(Object.hasOwn(row, 'request')
@@ -936,8 +947,8 @@ export default function App(): React.JSX.Element {
         return
       }
       // 先取 id：React 的函数式更新是延迟执行的，done 分支会把 ref 置空
-      const id = activeRef.current
-      if (!id) return
+      const id = activeRef.current ?? ''
+      if (!id && event.type !== 'done') return
 
       if (event.type === 'delta') {
         // 按帧合并：端点一秒能推几十个 delta，逐个 setState 会挤爆渲染。
@@ -1038,7 +1049,6 @@ export default function App(): React.JSX.Element {
       }
 
       if (event.type === 'run') {
-        activeTaskRunIdRef.current = event.run.id
         setConfirmReq((current) => current?.taskRunId && current.taskRunId !== event.run.id ? null : current)
         const terminal = ['done', 'failed', 'cancelled', 'paused'].includes(event.run.status)
         setMessages((prev) => {
@@ -1083,19 +1093,34 @@ export default function App(): React.JSX.Element {
           if (owner?.sessionId === sessionIdRef.current) owner.settledSeq = seq
         }
         const elapsed = startedRef.current ? Date.now() - startedRef.current : undefined
+        const activeRun = taskRunsRef.current.find((run) =>
+          run.id === activeTaskRunIdRef.current && run.sessionId === sessionIdRef.current)
+        const settledActiveRun = settleTaskRunOnDone(activeRun, event)
         setMessages((prev) => {
-          const idx = prev.findIndex((m) => m.id === id)
+          let idx = id ? prev.findIndex((message) => message.id === id) : -1
+          if (idx < 0) {
+            for (let i = prev.length - 1; i >= 0; i--) {
+              const message = prev[i]
+              if (message.role === 'assistant' &&
+                  (message.streaming || (activeTaskRunIdRef.current && message.run?.id === activeTaskRunIdRef.current))) {
+                idx = i
+                break
+              }
+            }
+          }
           if (idx < 0) return prev
           const next = prev.slice()
           // done 带全文：以它为准对齐，渲染端丢过的增量在这里补齐
           const full = typeof event.text === 'string' && event.text ? event.text : next[idx].content
+          const run = settledActiveRun ?? settleTaskRunOnDone(next[idx].run, event)
           next[idx] = {
             ...next[idx],
             content: full,
             streaming: false,
             error: event.error,
             elapsedMs: elapsed,
-            usage: event.usage
+            usage: event.usage,
+            ...(run ? { run } : {})
           }
           return next
         })

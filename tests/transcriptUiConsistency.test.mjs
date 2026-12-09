@@ -82,6 +82,42 @@ test('matching UI retains renderer annotations while a newer user draft is not r
   assert.equal(uiConsistentWith(ahead, completed), ahead)
 })
 
+test('C19 legacy queue IDs replace stale positional rows and follow the answer across transcript shifts', () => {
+  const queueId = 'queue-owner-42'
+  const transcript = [
+    { role: 'user', content: 'BASE-USER' },
+    { role: 'assistant', content: 'BASE-ANSWER', stopReason: 'stop' },
+    { role: 'user', content: 'QUEUED-USER', queueId },
+    { role: 'toolResult', toolCallId: 'queue-tool', content: [{ type: 'text', text: 'QUEUE-TOOL-RESULT' }] },
+    { role: 'assistant', content: 'QUEUED-ANSWER', stopReason: 'stop' }
+  ]
+  const current = uiFromTranscript(transcript)
+  current[0].id = 'legacy-base-user'
+  current[1].id = 'legacy-base-assistant'
+  current[2].id = 't-2'
+  current[2].request = { text: 'STALE-POSITIONAL-REQUEST', images: ['wrong-owner.png'] }
+  current[3].id = 't-4'
+  current[3].runId = 'STALE-PRIOR-RUN'
+
+  const queueUserId = `q-${encodeURIComponent(queueId)}`
+  const queueAssistantId = `qa-${encodeURIComponent(queueId)}-0`
+  const aligned = uiConsistentWith(current, transcript)
+  assert.equal(aligned[0].id, 'legacy-base-user', 'unrelated legacy user identity remains intact')
+  assert.equal(aligned[1].id, 'legacy-base-assistant', 'unrelated legacy answer identity remains intact')
+  assert.equal(aligned[2].id, queueUserId, 'the queue ID outranks a stale row at the same position')
+  assert.equal(aligned[2].request, undefined, 'a stale request cannot migrate to a new owner')
+  assert.equal(aligned[2].images, undefined)
+  assert.equal(aligned[3].id, queueAssistantId, 'the assistant turn remains attached to its queue owner')
+  assert.equal(aligned[3].runId, undefined, 'a prior row annotation cannot migrate across the queue-owned turn')
+
+  const shifted = uiFromTranscript([{ role: 'system', content: 'RESOURCE_SHIFT' }, ...transcript])
+  assert.equal(shifted.find(row => row.content === 'QUEUED-USER')?.id, queueUserId)
+  assert.equal(shifted.find(row => row.content === 'QUEUED-ANSWER')?.id, queueAssistantId)
+  const reopened = uiConsistentWith(aligned, [{ role: 'system', content: 'RESOURCE_SHIFT' }, ...transcript])
+  assert.equal(reopened.find(row => row.content === 'QUEUED-USER')?.id, queueUserId)
+  assert.equal(reopened.find(row => row.content === 'QUEUED-ANSWER')?.id, queueAssistantId)
+})
+
 for (const userAborted of [true, false, undefined]) {
   test(`terminal projection requires host abort provenance (${userAborted}) and keeps SDK diagnostics and content`, () => {
     for (const stopReason of ['aborted', 'error']) {
