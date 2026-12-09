@@ -1,0 +1,70 @@
+# Dependencies
+/node_modules/
+
+# Build output
+/out/
+/dist/
+/build/*
+!/build/icon.ico
+
+# Local data, credentials, and runtime state
+/data/
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx
+*.key
+
+# Logs and generated reports
+*.log
+npm-debug.log*
+/e2e-export*.docx
+/b04-*
+/tests/f01-pi-adapter.evidence.json
+/.pi-*
+/.task-*
+
+# Temporary and local tool state
+/.tmp-*/
+/.context-sensitivity-*/
+/.zcode/
+/coverage/
+*.tsbuildinfo
+
+# Workspace-only plans and ledgers
+/*.md
+!/README.md
+!/CONTRIBUTING.md
+!/CODE_OF_CONDUCT.md
+!/SECURITY.md
+!/NOTICE.md
+!/THIRD-PARTY-NOTICES.md
+!/BUILDING.md
+/tools-block.txt
+/meta-block.txt
+/paper-settings.css
+
+# Keep only scripts used by package commands or tests
+/scripts/*
+!/scripts/contrast-audit.mjs
+!/scripts/v11-acceptance.mjs
+!/scripts/iab-ipc-fixture-core.mjs
+!/scripts/isolated-launch-env.mjs
+!/scripts/verify-pi-installed-delivery.mjs
+!/scripts/pi-program-rollback-history.mjs
+!/scripts/verify-packaged-pointer-isolation.mjs
+!/scripts/verify-pi-package.mjs
+!/scripts/pi-migration-matrix.mjs
+!/scripts/f03-task-matrix.mjs
+!/scripts/f01-pi-adapter-probe.mjs
+!/scripts/install.ps1
+
+# Unreviewed samples and local screenshots
+/demo/
+/screenshots/
+
+# Operating system files
+.DS_Store
+Thumbs.db

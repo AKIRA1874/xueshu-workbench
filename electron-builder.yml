@@ -1,0 +1,37 @@
+appId: com.local.xueshu.workbench
+productName: 黑猫
+copyright: Copyright © 2026 黑猫警长
+directories:
+  output: dist
+  buildResources: build
+files:
+  - out/**
+  - package.json
+  - '!**/*.map'
+asar: true
+extraResources:
+  - from: mcp-servers
+    to: mcp-servers
+    filter:
+      - '**/*'
+compression: normal
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.ico
+  artifactName: 黑猫-Setup-${version}.${ext}
+  requestedExecutionLevel: asInvoker
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: 黑猫
+  deleteAppDataOnUninstall: false
+  language: "2052"
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
