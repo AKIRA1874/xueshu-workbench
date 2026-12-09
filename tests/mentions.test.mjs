@@ -9,7 +9,7 @@ test('@ 触发：末尾的 @ 词可取到查询串', () => {
 })
 
 test('@ 触发：邮箱与带空格的 @ 词不算', () => {
-  assert.equal(activeMention('mail a@b.com'), null)
+  assert.equal(activeMention('mail user@example.invalid'), null)
   assert.equal(activeMention('@foo bar'), null)
   assert.equal(activeMention('没有 at'), null)
 })
