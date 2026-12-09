@@ -335,7 +335,7 @@ export interface JobInfo {
 }
 
 export type AgentEvent =
-  | { type: 'ui_projection'; ui: unknown[]; usage?: Usage; seq: number; turnRevision: number; sessionId: string }
+  | { type: 'ui_projection'; backend?: 'legacy' | 'pi-session-manager'; ui: unknown[]; usage?: Usage; seq: number; turnRevision: number; sessionId: string }
   | { type: 'delta'; text: string; seq?: number; sessionId?: string }
   | { type: 'tool_start'; id: string; name: string; args: unknown; sessionId?: string; sdkEntryId?: string; requestId?: string; taskRunId?: string }
   | {

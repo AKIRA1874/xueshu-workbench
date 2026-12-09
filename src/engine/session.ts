@@ -748,7 +748,7 @@ export class ChatSession {
   async ready(): Promise<void> { await this.recoveryReady }
 
   private async publishSettledUi(): Promise<void> {
-    if (!this.cb.onUiMessages || this.backend !== 'pi-session-manager') return
+    if (!this.cb.onUiMessages) return
     while (this.transcriptTasks.size) await Promise.allSettled([...this.transcriptTasks])
     await this.integration?.flush?.()
     await this.cb.onUiMessages(this.uiMessages)

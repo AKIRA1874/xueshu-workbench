@@ -461,8 +461,8 @@ async function buildSession(cfg: AppConfig, history?: unknown[], sessionId = act
       onUiMessages: (messages) => {
         if (session !== built || activeId !== sid || built.isDisposing || sessionOwners.get(sid) !== owner ||
             settledTurnRevision !== activeTurnRevision || activeBusy) return
-        activeUi = uiConsistentWith(activeUi, messages, { authoritative: true })
-        send('agent:event', { type: 'ui_projection', sessionId: sid, seq: settledSeq,
+        activeUi = uiConsistentWith(activeUi, messages, { authoritative: built.backend === 'pi-session-manager' })
+        send('agent:event', { type: 'ui_projection', backend: built.backend, sessionId: sid, seq: settledSeq,
           turnRevision: settledTurnRevision, ui: structuredClone(activeUi), usage: built.sessionUsage })
       }
     },

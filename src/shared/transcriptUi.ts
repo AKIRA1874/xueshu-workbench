@@ -20,6 +20,7 @@ interface MessageLike {
   entryId?: string
   messageId?: string
   id?: string
+  queueId?: string
   role?: string
   content?: unknown
   toolCallId?: string
@@ -54,6 +55,8 @@ export interface UiMessage {
   id: string
   /** Canonical SDK owner; independent of cache order, text and renderer drafts. */
   entryId?: string
+  /** Stable owner for user messages consumed from the legacy steering/follow-up queue. */
+  queueId?: string
   role: 'user' | 'assistant'
   content: string
   tools: UiToolRun[]
@@ -87,8 +90,9 @@ function toolCallsOf(content: unknown): TranscriptToolCall[] {
 }
 
 /** Entry identity wins; legacy transcripts explicitly retain their historical t-index IDs. */
-function messageIdentity(message: MessageLike, index: number): Pick<UiMessage, 'id' | 'entryId'> {
+function messageIdentity(message: MessageLike, index: number): Pick<UiMessage, 'id' | 'entryId' | 'queueId'> {
   if (typeof message.entryId === 'string' && message.entryId) return { id: `pi-${encodeURIComponent(message.entryId)}`, entryId: message.entryId }
+  if (typeof message.queueId === 'string' && message.queueId) return { id: `q-${encodeURIComponent(message.queueId)}`, queueId: message.queueId }
   const id = message.messageId || message.id
   return typeof id === 'string' && id ? { id: `m-${encodeURIComponent(id)}` } : { id: `t-${index}` }
 }
@@ -124,9 +128,13 @@ export function uiFromTranscript(messages: unknown[]): UiMessage[] {
   const out: UiMessage[] = []
   /** toolCallId → 它所在的工具行 */
   const toolIndex = new Map<string, UiToolRun>()
+  let queueOwnerId: string | undefined
+  let queueAssistantIndex = 0
   messages.forEach((raw, i) => {
     const m = (raw ?? {}) as MessageLike
     if (m.role === 'user') {
+      queueOwnerId = typeof m.queueId === 'string' && m.queueId ? m.queueId : undefined
+      queueAssistantIndex = 0
       const msg: UiMessage = { ...messageIdentity(m, i), role: 'user', content: textOfContent(m.content), tools: [] }
       if (typeof m.entryId === 'string' && m.entryId) {
         // Missing or invalid canonical metadata also clears a stale cache's request.
@@ -143,8 +151,16 @@ export function uiFromTranscript(messages: unknown[]): UiMessage[] {
         m.stopReason === 'aborted' ||
         m.stopReason === 'error' ||
         (calls.length > 0 && m.stopReason !== 'stop' && m.stopReason !== 'length')
+      const identity = messageIdentity(m, i)
+      if (queueOwnerId) {
+        identity.queueId = queueOwnerId
+        if (!m.entryId && !m.messageId && !m.id) {
+          identity.id = `qa-${encodeURIComponent(queueOwnerId)}-${queueAssistantIndex}`
+        }
+        queueAssistantIndex += 1
+      }
       const msg: UiMessage = {
-        ...messageIdentity(m, i),
+        ...identity,
         role: 'assistant',
         content: textOfContent(m.content),
         tools: calls.map((c) => ({ id: c.id, name: c.name, args: c.arguments, status: 'running' as const })),
@@ -198,11 +214,13 @@ export function uiConsistentWith(ui: unknown[], messages: unknown[], options: { 
     const id = row.entryId ? `pi-${encodeURIComponent(row.entryId)}` : row.id
     byId.set(id, byId.has(id) ? null : row)
   }
+  const hasStableIdentity = (row: UiMessage) => authoritative || Boolean(row.entryId || row.queueId)
   const visibleFor = (row: UiMessage, index: number): UiMessage | undefined =>
-    authoritative ? byId.get(row.id) ?? undefined : current[index]
+    hasStableIdentity(row) ? byId.get(row.id) ?? undefined : current[index]
   const same = current.length === projected.length && projected.every((row, index) => {
     const visible = current[index]
-    return (!authoritative || (visible?.id === row.id && visible.entryId === row.entryId && visible.streaming === undefined &&
+    const stableIdentity = hasStableIdentity(row)
+    return (!stableIdentity || (visible?.id === row.id && visible.entryId === row.entryId && visible.queueId === row.queueId && visible.streaming === undefined &&
       visible.interrupted === row.interrupted && (!Object.hasOwn(row, 'request') ||
         (JSON.stringify(visible.request) === JSON.stringify(row.request) && JSON.stringify(visible.images) === JSON.stringify(row.images))))) &&
       visible?.role === row.role && visible.content === row.content && visible.error === row.error &&
@@ -210,16 +228,17 @@ export function uiConsistentWith(ui: unknown[], messages: unknown[], options: { 
       visible.tools?.length === row.tools.length && row.tools.every((tool, i) => {
         const shown = visible.tools[i]
         return shown.id === tool.id && shown.status === tool.status && shown.preview === tool.preview &&
-          (!authoritative || (shown.name === tool.name && JSON.stringify(shown.args) === JSON.stringify(tool.args)))
+          (!stableIdentity || (shown.name === tool.name && JSON.stringify(shown.args) === JSON.stringify(tool.args)))
       })
   })
   if (same) return current
   return projected.map((row, index) => {
     const visible = visibleFor(row, index)
-    if (visible?.role !== row.role || (!authoritative && row.role === 'user' && visible.content !== row.content)) return row
-    const aligned = { ...visible, ...row, id: authoritative ? row.id : visible.id, streaming: false,
+    const stableIdentity = hasStableIdentity(row)
+    if (visible?.role !== row.role || (!stableIdentity && row.role === 'user' && visible.content !== row.content)) return row
+    const aligned = { ...visible, ...row, id: stableIdentity ? row.id : visible.id, streaming: false,
       tools: row.tools.map((tool) => ({ ...visible.tools?.find((entry) => entry.id === tool.id), ...tool })) }
-    if (authoritative) Reflect.deleteProperty(aligned, 'streaming')
+    if (stableIdentity) Reflect.deleteProperty(aligned, 'streaming')
     return aligned
   })
 }

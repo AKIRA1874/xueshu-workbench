@@ -6,7 +6,7 @@ import { register, srcUrl } from './helpers/ts-loader.mjs'
 import { installBrowserGlobals, textOf } from './helpers/test-env.mjs'
 register()
 installBrowserGlobals()
-const { default: App } = await import(srcUrl('renderer', 'src', 'App.tsx'))
+const { default: App, settleTaskRunOnDone } = await import(srcUrl('renderer', 'src', 'App.tsx'))
 const { default: InstructionQueue } = await import(srcUrl('renderer', 'src', 'InstructionQueue.tsx'))
 const { orderSessionTree, SessionTreeView } = await import(srcUrl('renderer', 'src', 'SessionTree.tsx'))
 const { default: SessionNodeTree, SessionNodeTreeView } = await import(srcUrl('renderer', 'src', 'SessionNodeTree.tsx'))
@@ -142,6 +142,28 @@ test('C16 usage settled totals replace already-counted summaries and reject stal
   assert.match(note(), /92 in \/ 25 out/, 'committed canonical projection reconciles a previously incremental completion')
 })
 
+test('done event settles a running TaskRun and preserves other terminal states', async (t) => {
+  const run = { id: 'chat-run', sessionId: 's1', title: '完成态核验', prompt: '完成态核验', status: 'running',
+    createdAt: 1, updatedAt: 1, steps: [], stepSeq: 0, eventCount: 1 }
+  const stop = { type: 'done', usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, finishReason: 'stop' }
+  const failed = { ...stop, error: 'provider error' }
+  const aborted = { ...stop, finishReason: 'abort' }
+
+  assert.equal(settleTaskRunOnDone(run, stop).status, 'done')
+  assert.equal(settleTaskRunOnDone(run, failed).status, 'failed')
+  assert.equal(settleTaskRunOnDone(run, aborted).status, 'paused')
+  assert.equal(settleTaskRunOnDone({ ...run, status: 'cancelled' }, stop).status, 'cancelled')
+  assert.equal(settleTaskRunOnDone(undefined, stop), undefined)
+
+  const { render, event } = eventApp(t, { 3: [], 34: 's1', 49: '任务' }, { send: async () => ({ ok: true }) })
+  await tick()
+  nodes(render(), (node) => node.type === 'textarea')[0].props.onChange({ target: { value: '完成态核验' } })
+  await nodes(render(), (node) => node.type === 'button' && node.props['aria-label'] === '发送')[0].props.onClick()
+  event({ type: 'run', sessionId: 's1', run })
+  event({ type: 'done', sessionId: 's1', seq: 1, text: '已完成', finishReason: 'stop', usage: stop.usage })
+  assert.equal(component(render(), 'RunTrace')?.props.run.status, 'done')
+})
+
 test('C16 same-session reopen refreshes canonical usage while retaining editor and displayed messages', async () => {
   const render = setup({ activateSession: async () => snapshot([], { usage: { input: 71, output: 23, cacheRead: 11, cacheWrite: 5 } }) })
   nodes(render(), (node) => node.type === 'textarea')[0].props.onChange({ target: { value: 'PRESERVED-USAGE-DRAFT' } })
@@ -149,6 +171,42 @@ test('C16 same-session reopen refreshes canonical usage while retaining editor a
   assert.match(text(nodes(render(), (node) => node.props.className === 'composer-note')[0]), /87 in \/ 23 out/)
   assert.equal(nodes(render(), (node) => node.type === 'textarea')[0].props.value, 'PRESERVED-USAGE-DRAFT')
   assert.match(text(render()), /第三问/)
+})
+
+test('legacy projection preserves queue identity, rejects incompatible rows, and retries by exact identity', async (t) => {
+  const queueOwnerId = 'queue-owner-1'
+  const queueUserId = `q-${encodeURIComponent(queueOwnerId)}`
+  const existing = [msg('legacy-u1', 'user', '已有问题'), msg('legacy-a1', 'assistant', '已有回答')]
+  const queuedUser = { ...msg(queueUserId, 'user', 'QUEUED-USER'), request: { text: 'QUEUED-REQUEST-ONLY', images: ['X:/queue-owned.png'] } }
+  const projected = [...existing, queuedUser, msg('legacy-a2', 'assistant', 'QUEUED-ANSWER')]
+  const calls = []
+  const { render, event } = eventApp(t, { 3: existing }, {
+    rewindToUsers: async (...args) => { calls.push(['rewind', ...args]); return { ok: true, snapshot: snapshot([]) } },
+    send: async (...args) => { calls.push(['send', ...args]); return { ok: true } }
+  })
+  event({ type: 'ui_projection', backend: 'legacy', sessionId: 's1', seq: 1, turnRevision: 1, ui: projected })
+  let tree = render()
+  assert.equal(nodes(tree, (node) => node.props.id === `msg-${queueUserId}`).length, 1, 'a legacy q-id projection is adopted')
+  event({ type: 'ui_projection', backend: 'legacy', sessionId: 's1', seq: 2, turnRevision: 2, ui: projected })
+  event({ type: 'ui_projection', backend: 'legacy', sessionId: 's1', seq: 1, turnRevision: 1, ui: [] })
+  event({ type: 'ui_projection', backend: 'legacy', sessionId: 'foreign', seq: 3, turnRevision: 3, ui: [] })
+  event({ type: 'ui_projection', backend: 'pi-session-manager', sessionId: 's1', seq: 3, turnRevision: 3, ui: [msg(queueUserId, 'user', 'REJECTED')] })
+  tree = render()
+  assert.equal(nodes(tree, (node) => node.props.id === `msg-${queueUserId}`).length, 1, 'SDK projections without entryId are rejected')
+  assert.doesNotMatch(text(tree), /REJECTED/)
+
+  const wrongIdentityUser = msg(`q-${encodeURIComponent('different-owner')}`, 'user', 'QUEUED-USER')
+  event({ type: 'ui_projection', backend: 'legacy', sessionId: 's1', seq: 4, turnRevision: 4, ui: [...existing, queuedUser, wrongIdentityUser] })
+  tree = render()
+  assert.equal(nodes(tree, (node) => node.props.id === `msg-${queueUserId}`).length, 1)
+  buttons(tree, '改')[2].props.onClick()
+  tree = render()
+  assert.equal(nodes(tree, (node) => node.type === 'textarea')[0].props.value, 'QUEUED-USER')
+  buttons(tree, '重发')[0].props.onClick()
+  await tick()
+  assert.deepEqual(calls[0].slice(1, 2), [2])
+  assert.deepEqual(calls[0][3], { userId: wrongIdentityUser.id, userTurnIndex: 2 })
+  assert.deepEqual(calls[1].slice(1), ['QUEUED-USER', [], { text: 'QUEUED-USER', images: [], context: undefined }])
 })
 
 test('D01 manual compaction keeps draft/attachments, locks history and leaves identity-bound cancellation reachable', async () => {

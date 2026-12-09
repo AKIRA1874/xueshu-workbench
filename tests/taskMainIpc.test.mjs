@@ -295,6 +295,63 @@ test('E-01 real queue IPC withdraws one duplicate and persists pending/removed s
   assert.equal((await h.call('chat:queues')).queued, 0)
 })
 
+test('C18 legacy consumed follow-up publishes its committed owner projection and remains editable by user ID', async (t) => {
+  const h = await harness(record(`legacy-queue-${++serial}`, history.slice(0, 2), rows.slice(0, 2)))
+  t.after(async () => { await h.state.session?.dispose(); await h.state.persistChain })
+  assert.equal(h.state.session.backend, 'legacy')
+  fake.requests = []
+  fake.queue = [{ chunks: ['QUEUE-BASE-ANSWER'], delayMs: 80 }, { text: 'QUEUED-ANSWER' }]
+  const sending = h.call('chat:send', { text: 'QUEUE-BASE' })
+  await until(() => fake.requests.length === 1, { label: 'legacy base model request' })
+  assert.equal((await h.call('chat:followUp', { text: 'QUEUED-USER' })).ok, true)
+  const queuedOwner = (await h.call('chat:queues')).items.find((item) => item.text === 'QUEUED-USER')
+  assert.ok(queuedOwner?.id)
+  await sending
+  await h.state.persistChain
+
+  const disk = await store.readSession(h.state.activeId)
+  assert.equal(fake.requests.length, 2)
+  assert.match(JSON.stringify(disk.messages), /QUEUED-USER/)
+  assert.equal(disk.messages.find((message) => message.role === 'user' && message.content === 'QUEUED-USER').queueId, queuedOwner.id)
+  assert.match(JSON.stringify(disk.ui), /QUEUED-USER/)
+  const projections = h.events.filter((event) => event.channel === 'agent:event' && event.payload.type === 'ui_projection')
+  assert.equal(projections.length, 1, 'a committed legacy queue projection must reach the renderer once')
+  const event = projections[0].payload
+  assert.equal(event.backend, 'legacy')
+  assert.equal(event.sessionId, h.state.activeId)
+  assert.ok(Number.isSafeInteger(event.seq) && event.seq > 0)
+  assert.ok(Number.isSafeInteger(event.turnRevision) && event.turnRevision > 0)
+  assert.deepEqual(event.ui, disk.ui)
+  assert.equal(event.ui[0].id, 'u1', 'the existing user row retains its stable renderer identity')
+
+  const users = event.ui.filter((row) => row.role === 'user')
+  assert.equal(users.length, 3)
+  const queuedUser = users[2]
+  assert.equal(queuedUser.content, 'QUEUED-USER')
+  assert.equal(queuedUser.id, `q-${encodeURIComponent(queuedOwner.id)}`, 'the consumed queue ID owns the appended legacy user row')
+  const projectedAgain = uiConsistentWith(disk.ui, disk.messages).find((row) => row.role === 'user' && row.content === 'QUEUED-USER')
+  const projectedAfterResourceChange = uiConsistentWith(disk.ui, [{ role: 'system', content: 'SYSTEM_RESOURCE_CHANGE' }, ...disk.messages])
+    .find((row) => row.role === 'user' && row.content === 'QUEUED-USER')
+  assert.equal(projectedAgain.id, queuedUser.id)
+  assert.equal(projectedAfterResourceChange.id, queuedUser.id, 'queue owner identity survives a shifted transcript projection')
+  await h.state.activateSession(h.state.activeId)
+  assert.deepEqual(h.state.activeUi, disk.ui, 'reopening restores the committed legacy owner projection')
+  assert.equal(h.state.activeUi.find((row) => row.content === 'QUEUED-USER').id, queuedUser.id)
+  const beforeRejectedEdit = structuredClone(h.state.activeUi)
+  const rejected = await h.call('chat:rewind', { userCount: 2, target: { userId: 'stale-user-id', userTurnIndex: 2 } })
+  assert.equal(rejected.ok, false)
+  assert.deepEqual(h.state.activeUi, beforeRejectedEdit, 'a mismatched user identity cannot mutate the legacy history')
+
+  const edited = await h.call('chat:rewind', { userCount: 2, target: { userId: queuedUser.id, userTurnIndex: 2 } })
+  assert.equal(edited.ok, true, edited.error)
+  fake.queue = [{ text: 'EDITED-QUEUED-ANSWER' }]
+  assert.equal((await h.call('chat:send', { text: 'EDITED-QUEUED-USER' })).ok, true)
+  assert.match(seenText(fake.requests.at(-1)), /QUEUE-BASE-ANSWER/)
+  assert.doesNotMatch(seenText(fake.requests.at(-1)), /user: QUEUED-USER(?:\n|$)|QUEUED-ANSWER/)
+  await h.state.persistChain
+  assert.match(JSON.stringify((await store.readSession(h.state.activeId)).ui), /EDITED-QUEUED-USER/)
+})
+
 test('E-02 actual tasks:resume resumes the selected original run after snapshot response, rejects duplicate/terminal runs', async () => {
   const h = await harness(record(`resume-${++serial}`, [], []))
   fake.requests = []; fake.queue = [{ error: 'controlled failure' }]
